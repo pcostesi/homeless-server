@@ -1,0 +1,7 @@
+.cache/
+*.img
+*.img.xz
+secrets*
+*.swp
+*.swo
+.DS_Store

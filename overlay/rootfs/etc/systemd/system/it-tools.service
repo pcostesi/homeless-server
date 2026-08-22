@@ -1,0 +1,16 @@
+[Unit]
+Description=Serve IT-Tools static web application
+After=network.target
+
+[Service]
+User=www-data
+Group=www-data
+ExecStart=/usr/bin/python3 -m http.server 8082 --bind 0.0.0.0 --directory /var/lib/homeless-web/it-tools
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

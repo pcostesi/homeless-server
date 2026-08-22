@@ -1,0 +1,98 @@
+#!/bin/bash
+# webtools-update — install verified static CyberChef and Homer releases.
+set -euo pipefail
+
+WEB_ROOT=/var/lib/homeless-web
+CYBERCHEF_URL=https://github.com/gchq/CyberChef/releases/download/v11.4.0/CyberChef_49d1a5634a67a3b806c6db0fdca7dcecb41a776c.zip
+CYBERCHEF_SHA256=423635c4fe05eba1be1e000aae3a82c711c5599c1bc1c0b625a02d344bd51bc4
+HOMER_URL=https://github.com/bastienwirtz/homer/releases/download/v26.4.2/homer.zip
+HOMER_SHA256=35e0c1588b5845c0ab6630e7aa45608c14d85a22f232965a955b7e2c47b7743c
+IT_TOOLS_URL=https://github.com/CorentinTh/it-tools/releases/download/v2024.10.22-7ca5933/it-tools-2024.10.22-7ca5933.zip
+IT_TOOLS_SHA256=eef276d675db6053bdc65cd8482a566785561c70eed5035a0e05b0e627b0989d
+TMP=$(mktemp -d)
+TAILSCALE_IP=
+SSH_USER=$(getent passwd 1000 | cut -d: -f1)
+
+if command -v tailscale >/dev/null 2>&1; then
+    TAILSCALE_IP=$(tailscale ip -4 2>/dev/null | head -n 1 || true)
+fi
+
+cleanup() { rm -rf "$TMP"; }
+trap cleanup EXIT
+
+download() {
+    local url=$1 sha256=$2 archive=$3 destination=$4
+
+    curl -fL --retry 3 -o "$archive" "$url"
+    echo "$sha256  $archive" | sha256sum -c -
+    mkdir -p "$destination"
+    python3 - "$archive" "$destination" <<'PY'
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    archive.extractall(sys.argv[2])
+PY
+}
+
+echo "==> CyberChef v11.4.0"
+download "$CYBERCHEF_URL" "$CYBERCHEF_SHA256" "$TMP/cyberchef.zip" "$TMP/cyberchef"
+# nginx uses this fallback name and serves its adjacent .gz file when clients
+# advertise gzip support.
+ln -s "CyberChef_v11.4.0.html" "$TMP/cyberchef/index.html"
+
+echo "==> Homer v26.4.2"
+download "$HOMER_URL" "$HOMER_SHA256" "$TMP/homer.zip" "$TMP/homer"
+
+echo "==> IT-Tools v2024.10.22-7ca5933"
+download "$IT_TOOLS_URL" "$IT_TOOLS_SHA256" "$TMP/it-tools.zip" "$TMP/it-tools-archive"
+
+cat > "$TMP/homer/assets/config.yml" <<'EOF'
+title: Homeless
+subtitle: Pi Zero W pocket server
+logo: false
+footer: false
+columns: "2"
+services:
+  - name: Tools
+    icon: fa fa-wrench
+    items:
+      - name: CyberChef
+        subtitle: USB or local WiFi
+        url: http://homeless.local:8080
+        target: "_blank"
+      - name: IT-Tools
+        subtitle: USB or local WiFi
+        url: http://homeless.local:8082
+        target: "_blank"
+EOF
+
+if [ -n "$TAILSCALE_IP" ]; then
+    cat >> "$TMP/homer/assets/config.yml" <<EOF
+      - name: CyberChef via Tailscale
+        subtitle: Remote access
+        url: http://${TAILSCALE_IP}:8080
+        target: "_blank"
+      - name: IT-Tools via Tailscale
+        subtitle: Remote access
+        url: http://${TAILSCALE_IP}:8082
+        target: "_blank"
+EOF
+fi
+
+cat >> "$TMP/homer/assets/config.yml" <<EOF
+  - name: Server
+    icon: fa fa-server
+    items:
+      - name: SSH
+        subtitle: ${SSH_USER}@10.55.0.1
+        url: ssh://${SSH_USER}@10.55.0.1
+EOF
+
+install -d -m 755 "$WEB_ROOT"
+rm -rf "$WEB_ROOT/cyberchef" "$WEB_ROOT/homer" "$WEB_ROOT/it-tools"
+mv "$TMP/cyberchef" "$WEB_ROOT/cyberchef"
+mv "$TMP/homer" "$WEB_ROOT/homer"
+mv "$TMP/it-tools-archive/dist" "$WEB_ROOT/it-tools"
+chmod -R a+rX "$WEB_ROOT/cyberchef" "$WEB_ROOT/homer" "$WEB_ROOT/it-tools"
+chown -R root:root "$WEB_ROOT"

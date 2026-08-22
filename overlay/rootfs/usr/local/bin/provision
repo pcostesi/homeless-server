@@ -1,0 +1,88 @@
+#!/bin/bash
+# provision — idempotent online setup for homeless-server.
+# Safe to run repeatedly; heavy steps are skipped once a marker exists.
+# Usage: provision [-f]   (-f forces everything to run again)
+set -euo pipefail
+
+MARKER=/var/lib/homeless/provisioned
+RASPBIAN_MIRROR=${RASPBIAN_MIRROR:-http://mirror.ox.ac.uk/sites/archive.raspbian.org/archive/raspbian}
+TAILSCALE_INSTALL_URL=https://tailscale.com/install.sh
+TAILSCALE_INSTALL_SHA256=805e85ed6f6f81a7ea2e70d52d47e7d5290863299e5c922b2787d71aa312f22e
+
+if [ "$(id -u)" -ne 0 ]; then
+    exec sudo -- "$0" "$@"
+fi
+
+if [ -f /etc/apt/sources.list.d/raspbian.sources ]; then
+    sed -i "s|^URIs: .*|URIs: $RASPBIAN_MIRROR|" /etc/apt/sources.list.d/raspbian.sources
+fi
+cat > /etc/apt/apt.conf.d/99homeless-network <<'EOF'
+Acquire::ForceIPv4 "true";
+Acquire::Retries "3";
+EOF
+
+# Older cards pre-created this home while injecting SSH keys, leaving the
+# parent directory and copied skel files root-owned after first boot.
+PRIMARY_USER=$(getent passwd 1000 | cut -d: -f1 || true)
+if [ -n "$PRIMARY_USER" ]; then
+    PRIMARY_HOME=$(getent passwd "$PRIMARY_USER" | cut -d: -f6)
+    install -d -m 755 -o "$PRIMARY_USER" -g "$PRIMARY_USER" "$PRIMARY_HOME"
+    if [ ! -e "$PRIMARY_HOME/.bashrc" ]; then
+        cp -a /etc/skel/. "$PRIMARY_HOME/"
+    fi
+    chown -R "$PRIMARY_USER:$PRIMARY_USER" "$PRIMARY_HOME"
+fi
+
+echo "==> apt update ($RASPBIAN_MIRROR)"
+apt-get update -y
+
+if [ "${1:-}" != "-f" ] && [ -e "$MARKER" ]; then
+    echo "Already provisioned. Use 'provision -f' to run everything again."
+    exit 0
+fi
+
+echo "==> install"
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    dnsmasq avahi-daemon avahi-utils whiptail curl ca-certificates git \
+    htop tmux dphys-swapfile jq yq rclone python3 nginx-light
+
+# nginx serves CyberChef's precompressed release assets on port 8080. The
+# package default listens on port 80, which Homer owns instead.
+rm -f /etc/nginx/sites-enabled/default
+systemctl restart nginx
+
+echo "==> swap: 512M"
+if grep -q '^CONF_SWAPSIZE=' /etc/dphys-swapfile 2>/dev/null; then
+    sed -i 's/^CONF_SWAPSIZE=.*/CONF_SWAPSIZE=512/' /etc/dphys-swapfile
+else
+    echo 'CONF_SWAPSIZE=512' >> /etc/dphys-swapfile
+fi
+systemctl restart dphys-swapfile || true
+
+echo "==> services"
+systemctl enable --now avahi-daemon dnsmasq ssh
+
+echo "==> web tools"
+webtools-update
+systemctl disable --now cyberchef.service 2>/dev/null || true
+systemctl enable --now nginx homer it-tools
+
+echo "==> tailscale"
+if ! command -v tailscale >/dev/null 2>&1; then
+    TAILSCALE_INSTALLER=$(mktemp)
+    curl --proto '=https' --tlsv1.2 -fsSL -o "$TAILSCALE_INSTALLER" "$TAILSCALE_INSTALL_URL"
+    echo "$TAILSCALE_INSTALL_SHA256  $TAILSCALE_INSTALLER" | sha256sum -c -
+    sh "$TAILSCALE_INSTALLER"
+    rm -f "$TAILSCALE_INSTALLER"
+fi
+systemctl enable --now tailscaled
+
+mkdir -p /var/lib/homeless
+touch "$MARKER"
+
+echo
+echo "Provisioning complete."
+echo "Addresses: $(hostname -I)"
+echo "Next steps:"
+echo "  sudo tailscale up        # join your tailnet (open the printed URL)"
+echo "  From any tailnet device: ssh $PRIMARY_USER@$(hostname)"

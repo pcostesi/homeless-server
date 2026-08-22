@@ -1,0 +1,15 @@
+[connection]
+id=usb0-gadget
+type=ethernet
+interface-name=usb0
+autoconnect=true
+
+[ethernet]
+
+[ipv4]
+method=manual
+address1=10.55.0.1/29
+never-default=true
+
+[ipv6]
+method=ignore

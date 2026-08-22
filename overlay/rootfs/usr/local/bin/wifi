@@ -1,0 +1,71 @@
+#!/bin/bash
+# wifi — country setup plus NetworkManager's reliable interactive WiFi selector.
+set -u
+
+IFACE=${WIFI_IFACE:-wlan0}
+
+if [ "$(id -u)" -ne 0 ]; then
+    exec sudo -- "$0" "$@"
+fi
+
+box() { whiptail --title "homeless wifi" "$@"; }
+
+ensure_country() {
+    country=$(raspi-config nonint get_wifi_country 2>/dev/null || true)
+    if [ -z "$country" ]; then
+        country=$(box --inputbox "WiFi needs your two-letter ISO country code first.\nExamples: US, GB, IT:" 0 60 3>&1 1>&2 2>&3) || return 1
+        country=$(printf '%s' "$country" | tr '[:lower:]' '[:upper:]')
+        case $country in
+            [A-Z][A-Z]) ;;
+            *) box --msgbox "Enter a two-letter country code, such as US or GB." 0 0; return 1 ;;
+        esac
+        raspi-config nonint do_wifi_country "$country" || {
+            box --msgbox "Could not set WiFi country to $country." 0 0
+            return 1
+        }
+    fi
+    rfkill unblock wifi || true
+}
+
+current_ssid() {
+    nmcli -t -f NAME,DEVICE connection show --active 2>/dev/null |
+        while IFS=: read -r name dev _; do
+            if [ "$dev" = "$IFACE" ]; then
+                printf '%s' "$name"
+                break
+            fi
+        done
+}
+
+show_status() {
+    ssid=$(current_ssid)
+    if [ -z "$ssid" ]; then
+        box --msgbox "Not connected on $IFACE." 0 0
+        return
+    fi
+    ip=$(ip -4 -o addr show dev "$IFACE" | awk '{split($4,a,"/"); printf "%s ", a[1]}')
+    box --msgbox "Connected: $ssid\nIP: ${ip:-none}" 0 0
+}
+
+connect() {
+    ensure_country || return
+    nmtui connect
+    if [ -n "$(current_ssid)" ]; then
+        show_status
+        if box --defaultno --yesno "Connected. Run 'provision' now?\n(Installs Tailscale and extras.)" 0 0; then
+            exec /usr/local/bin/provision
+        fi
+    fi
+}
+
+while true; do
+    opt=$(box --menu "WiFi selector ($IFACE)" 0 70 5 \
+        connect "NetworkManager WiFi selector" \
+        status "Show current status" \
+        exit "Quit" 3>&1 1>&2 2>&3) || exit 0
+    case $opt in
+        connect) connect ;;
+        status) show_status ;;
+        exit) exit 0 ;;
+    esac
+done
